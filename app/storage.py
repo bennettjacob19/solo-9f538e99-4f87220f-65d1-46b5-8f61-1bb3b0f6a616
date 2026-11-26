@@ -1,21 +1,32 @@
 """On-disk storage layout, atomic metadata, crash recovery, peak accounting.
 
-Layout under DATA_DIR (per log id N, the original standard gzip is kept untouched
-and is never counted against the fast-mode cap):
+Layout under DATA_DIR (per log id N; the original standard gzip is kept untouched
+and is never counted against the cache cap):
 
-  meta.json                         global registry (atomic write)
-  logs/1/original.gz                original upload (basic mode data source)
-  logs/1/fast/                      fast-mode artifacts (count toward cap)
-      gzip.new / index.new          upgrade in progress (visible only after commit)
-      gzip / index                  committed fast-mode data
-      peak.json                     persistent peak / artifact accounting
+  meta.json                             global registry (atomic write)
+  logs/N/original.gz                    original upload (authoritative data source)
+  logs/N/cache/
+      current -> gen-000007             symlink to the *published* generation
+      gen-000007/
+          gzip                          rebuilt multi-member gzip
+          index                         binary marker index (4 KiB + 64 B/member)
+      gen-000008/ ...                   in-progress build; invisible until publish
+      peak.json                         persistent peak / artifact accounting
+
+A new generation is built entirely inside its own directory. Publishing is a single
+atomic symlink swap (os.replace on the symlink itself). Therefore:
+
+  * reads and locates keep using the previous generation while a rebuild or a
+    marker change is in flight;
+  * after a successful swap, no new query can resolve through the old directory;
+  * a crash before the swap leaves `current` pointing at the last published
+    generation, so locating with the last published markers still works;
+  * a crash after the swap is simply the new published state.
 
 meta.json states:
-  basic          - only original.gz exists; reads use full decompression
-  upgrading      - fast build in progress; reads still use original.gz
-  fast           - fast artifacts committed; range reads use the index
-A crash while "upgrading" is detected at startup (or on any inconsistent state) and
-rolled back; the original gzip always remains readable under the same log number.
+  basic       - only original.gz exists
+  upgrading   - a cache build is in progress; current (if any) stays authoritative
+  fast        - a generation is published and current resolves to it
 """
 
 from __future__ import annotations
@@ -40,6 +51,17 @@ def atomic_write_text(path: str, text: str):
     os.replace(tmp, path)
 
 
+def _fsync_dir(path: str):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 class Store:
     def __init__(self, data_dir: str):
         self.data_dir = data_dir
@@ -57,23 +79,46 @@ class Store:
     def original_path(self, log_id: int) -> str:
         return os.path.join(self.log_dir(log_id), "original.gz")
 
-    def fast_dir(self, log_id: int) -> str:
-        return os.path.join(self.log_dir(log_id), "fast")
+    def cache_dir(self, log_id: int) -> str:
+        return os.path.join(self.log_dir(log_id), "cache")
 
-    def gzip_path(self, log_id: int) -> str:
-        return os.path.join(self.fast_dir(log_id), "gzip")
+    def current_link(self, log_id: int) -> str:
+        return os.path.join(self.cache_dir(log_id), "current")
 
-    def index_path(self, log_id: int) -> str:
-        return os.path.join(self.fast_dir(log_id), "index")
+    def gen_dir(self, log_id: int, gen: int) -> str:
+        return os.path.join(self.cache_dir(log_id), f"gen-{gen:06d}")
 
-    def gzip_tmp(self, log_id: int) -> str:
-        return os.path.join(self.fast_dir(log_id), "gzip.new")
+    def gen_gzip(self, log_id: int, gen: int) -> str:
+        return os.path.join(self.gen_dir(log_id, gen), "gzip")
 
-    def index_tmp(self, log_id: int) -> str:
-        return os.path.join(self.fast_dir(log_id), "index.new")
+    def gen_index(self, log_id: int, gen: int) -> str:
+        return os.path.join(self.gen_dir(log_id, gen), "index")
 
     def peak_path(self, log_id: int) -> str:
-        return os.path.join(self.fast_dir(log_id), "peak.json")
+        return os.path.join(self.cache_dir(log_id), "peak.json")
+
+    def current_paths(self, log_id: int):
+        """Resolve the published generation. Returns (gzip, index) or None."""
+        link = self.current_link(log_id)
+        if not os.path.islink(link):
+            return None
+        gzip_path = os.path.realpath(os.path.join(link, "gzip"))
+        index_path = os.path.realpath(os.path.join(link, "index"))
+        if os.path.exists(gzip_path) and os.path.exists(index_path):
+            return gzip_path, index_path
+        return None
+
+    def next_generation(self, log_id: int) -> int:
+        existing = []
+        cdir = self.cache_dir(log_id)
+        if os.path.isdir(cdir):
+            for name in os.listdir(cdir):
+                if name.startswith("gen-"):
+                    try:
+                        existing.append(int(name[4:]))
+                    except ValueError:
+                        continue
+        return (max(existing) + 1) if existing else 1
 
     # ----- meta ------------------------------------------------------------
     def _load_meta(self) -> dict:
@@ -89,8 +134,8 @@ class Store:
 
     def list_logs(self):
         with self._lock:
-            return [dict(v, id=int(k)) for k, v in sorted(self.meta["logs"].items(),
-                                                          key=lambda kv: int(kv[0]))]
+            return [dict(v, id=int(k)) for k, v in
+                    sorted(self.meta["logs"].items(), key=lambda kv: int(kv[0]))]
 
     def get(self, log_id: int) -> dict | None:
         with self._lock:
@@ -99,7 +144,6 @@ class Store:
 
     # ----- upload ----------------------------------------------------------
     def add_upload(self, filename: str, src_stream) -> dict:
-        """Stream an upload to original.gz, validating gzip as it lands."""
         with self._lock:
             log_id = self.meta["next_id"]
             self.meta["next_id"] = log_id + 1
@@ -147,97 +191,138 @@ class Store:
         return {"peak_bytes": 0, "current_bytes": 0}
 
     def save_peak(self, log_id: int, peak: int, current: int):
-        os.makedirs(self.fast_dir(log_id), exist_ok=True)
+        os.makedirs(self.cache_dir(log_id), exist_ok=True)
         atomic_write_text(self.peak_path(log_id), json.dumps({
             "peak_bytes": int(peak),
             "current_bytes": int(current),
         }, indent=2))
 
-    def fast_artifacts_bytes(self, log_id: int) -> int:
+    def current_artifacts_bytes(self, log_id: int) -> int:
+        """Bytes occupied by the published generation + peak bookkeeping."""
         total = 0
-        for name in ("gzip", "index", "peak.json", "gzip.new", "index.new"):
-            p = os.path.join(self.fast_dir(log_id), name)
+        paths = self.current_paths(log_id)
+        if paths:
+            for p in paths:
+                total += os.path.getsize(p)
+        if os.path.exists(self.peak_path(log_id)):
+            total += os.path.getsize(self.peak_path(log_id))
+        return total
+
+    def gen_artifacts_bytes(self, log_id: int, gen: int) -> int:
+        total = 0
+        for name in ("gzip", "index"):
+            p = os.path.join(self.gen_dir(log_id, gen), name)
             if os.path.exists(p):
                 total += os.path.getsize(p)
         return total
 
-    # ----- state transitions -----------------------------------------------
-    def mark_upgrading(self, log_id: int, cap_bytes: int):
-        with self._lock:
-            entry = self.meta["logs"][str(log_id)]
-            entry["state"] = STATE_UPGRADING
-            entry["cap_bytes"] = int(cap_bytes)
-            self._save_meta()
-            os.makedirs(self.fast_dir(log_id), exist_ok=True)
+    # ----- generation lifecycle -------------------------------------------
+    def begin_generation(self, log_id: int) -> int:
+        """Create a fresh, empty generation directory and return its number."""
+        gen = self.next_generation(log_id)
+        os.makedirs(self.gen_dir(log_id, gen), exist_ok=False)
+        return gen
 
-    def commit_fast(self, log_id: int, peak_bytes: int):
-        """Publish fast artifacts atomically and switch state to fast."""
+    def publish_generation(self, log_id: int, gen: int, peak_bytes: int):
+        """Atomically point `current` at the new generation and commit meta.
+
+        The previous generation stays on disk until explicitly pruned, but after
+        this swap no query can resolve through it.
+        """
         with self._lock:
-            g_tmp, i_tmp = self.gzip_tmp(log_id), self.index_tmp(log_id)
-            if not (os.path.exists(g_tmp) and os.path.exists(i_tmp)):
-                raise RuntimeError("cannot commit: upgrade artifacts missing")
-            g_final, i_final = self.gzip_path(log_id), self.index_path(log_id)
-            os.replace(g_tmp, g_final)
-            os.replace(i_tmp, i_final)
-            current = self.fast_artifacts_bytes(log_id)
+            gdir = self.gen_dir(log_id, gen)
+            if not (os.path.exists(os.path.join(gdir, "gzip")) and
+                    os.path.exists(os.path.join(gdir, "index"))):
+                raise RuntimeError("cannot publish: generation artifacts missing")
+            link = self.current_link(log_id)
+            tmp_link = link + ".new"
+            if os.path.lexists(tmp_link):
+                os.remove(tmp_link)
+            os.symlink(os.path.basename(gdir), tmp_link)
+            os.replace(tmp_link, link)  # atomic symlink swap
+            _fsync_dir(self.cache_dir(log_id))
+
+            # Prune generations that are no longer published.
+            kept = os.path.basename(os.readlink(link))
+            for name in os.listdir(self.cache_dir(log_id)):
+                if name.startswith("gen-") and name != kept:
+                    self._rmtree(os.path.join(self.cache_dir(log_id), name))
+
+            current = self.current_artifacts_bytes(log_id)
             self.save_peak(log_id, max(peak_bytes, current), current)
             entry = self.meta["logs"][str(log_id)]
             entry["state"] = STATE_FAST
             entry["peak_bytes"] = max(peak_bytes, current)
             self._save_meta()
 
-    def rollback(self, log_id: int):
-        """Discard any unfinished upgrade; the original gzip stays authoritative."""
+    def discard_generation(self, log_id: int, gen: int | None):
+        """Remove an unpublished generation (failed/aborted build)."""
+        if gen is None:
+            return
+        gdir = self.gen_dir(log_id, gen)
+        if os.path.isdir(gdir):
+            self._rmtree(gdir)
+
+    def mark_upgrading(self, log_id: int, cap_bytes: int):
         with self._lock:
-            for p in (self.gzip_tmp(log_id), self.index_tmp(log_id),
-                      self.gzip_path(log_id), self.index_path(log_id)):
-                if os.path.exists(p):
-                    os.remove(p)
-            entry = self.meta["logs"].get(str(log_id))
-            if entry is None:
-                return
-            if entry["state"] == STATE_UPGRADING:
-                entry["state"] = STATE_BASIC
+            entry = self.meta["logs"][str(log_id)]
+            entry["state"] = STATE_UPGRADING
+            entry["cap_bytes"] = int(cap_bytes)
             self._save_meta()
+            os.makedirs(self.cache_dir(log_id), exist_ok=True)
+
+    def restore_published_state(self, log_id: int):
+        """After an aborted build: state reflects whether a cache is published."""
+        with self._lock:
+            entry = self.meta["logs"][str(log_id)]
+            if entry["state"] == STATE_UPGRADING:
+                entry["state"] = (STATE_FAST if self.current_paths(log_id)
+                                  else STATE_BASIC)
+                self._save_meta()
 
     # ----- crash recovery --------------------------------------------------
     def _recover(self):
-        """At startup: resolve any upgrade left unfinished by a crash.
+        """Resolve unfinished builds at startup.
 
-        - complete artifacts present (gzip + index) -> adopt them as committed,
-          even if meta still says "upgrading" (crash between rename and meta save)
-        - state == upgrading with partial/missing artifacts -> roll back to basic
-        - state == fast but artifacts gone -> inconsistent -> back to basic
-        A committed fast state with both artifacts present is left untouched.
+        * meta says fast but `current` is missing/dangling -> back to basic;
+        * meta says upgrading -> any unpublished gen-* dir is discarded, and the
+          last published generation (current symlink) remains authoritative, so
+          locating with the previously published markers still works;
+        * a complete generation never referenced by current is an unfinished
+          build and is removed; nothing is ever "adopted" without an explicit
+          publish, because its markers were never committed.
         """
         for log_id in list(self.meta["logs"]):
             lid = int(log_id)
             entry = self.meta["logs"][log_id]
             state = entry.get("state")
-            has_final = os.path.exists(self.gzip_path(lid)) and \
-                os.path.exists(self.index_path(lid))
-            has_tmp = os.path.exists(self.gzip_tmp(lid)) or \
-                os.path.exists(self.index_tmp(lid))
-            if has_final and state in (STATE_UPGRADING, STATE_FAST):
-                # Complete build: discard stale temp files and adopt the result.
-                for p in (self.gzip_tmp(lid), self.index_tmp(lid)):
-                    if os.path.exists(p):
-                        os.remove(p)
-                if state == STATE_UPGRADING:
-                    current = self.fast_artifacts_bytes(lid)
-                    self.save_peak(lid, max(entry.get("peak_bytes", 0), current),
-                                   current)
-                    entry["state"] = STATE_FAST
-                    entry["peak_bytes"] = max(entry.get("peak_bytes", 0), current)
-                    entry["recovered"] = True
-                    self._save_meta()
-            elif state == STATE_UPGRADING or has_tmp or \
-                    (state == STATE_FAST and not has_final):
-                self.rollback(lid)
-                entry = self.meta["logs"][log_id]
+            cdir = self.cache_dir(lid)
+            published = self.current_paths(lid)
+            if os.path.isdir(cdir):
+                kept = None
+                link = self.current_link(lid)
+                if os.path.islink(link):
+                    kept = os.path.basename(os.readlink(link))
+                for name in os.listdir(cdir):
+                    if name.startswith("gen-") and name != kept:
+                        self._rmtree(os.path.join(cdir, name))
+                # A dangling symlink means the target was lost: drop it.
+                if os.path.islink(link) and not published:
+                    os.remove(link)
+            if state == STATE_UPGRADING:
+                entry["state"] = STATE_FAST if published else STATE_BASIC
+                entry["recovered"] = True
+                self._save_meta()
+            elif state == STATE_FAST and not published:
+                entry["state"] = STATE_BASIC
                 entry["recovered"] = True
                 self._save_meta()
 
     # ----- helpers ---------------------------------------------------------
+    @staticmethod
+    def _rmtree(path: str):
+        import shutil
+        shutil.rmtree(path, ignore_errors=True)
+
     def lock(self):
         return self._lock
